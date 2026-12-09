@@ -9,6 +9,9 @@ config.json
 # 运行日志与临时文件
 *.log
 ocr_runtime/debug.log
+build/
+dist/
+*.spec
 .vscode/
 .idea/
 Thumbs.db

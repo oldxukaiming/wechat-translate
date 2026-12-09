@@ -1,0 +1,125 @@
+name: Build & Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.0.1)"
+        required: true
+        default: "v0.0.1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Portable
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ github.event.inputs.tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "Release tag resolved to: $tag"
+
+      - name: Install dependencies & PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build executable with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller `
+            --noconfirm `
+            --clean `
+            --onedir `
+            --windowed `
+            --name TeamsWeChatTranslator `
+            --collect-all speech_recognition `
+            --hidden-import PIL._tkinter_finder `
+            --hidden-import win32gui `
+            --hidden-import win32con `
+            --hidden-import win32process `
+            --hidden-import win32api `
+            --hidden-import pywintypes `
+            app.py
+
+      - name: Assemble portable bundle & verify files
+        shell: pwsh
+        run: |
+          $distDir = "dist\TeamsWeChatTranslator"
+          Copy-Item -Path "ocr_runtime" -Destination "$distDir\ocr_runtime" -Recurse -Force
+          Copy-Item -Path "README.md" -Destination "$distDir\README.md" -Force
+
+          # 基础完整性校验
+          $required = @(
+            "$distDir\TeamsWeChatTranslator.exe",
+            "$distDir\ocr_runtime\Weixin.exe",
+            "$distDir\ocr_runtime\mmmojo_64.dll",
+            "$distDir\ocr_runtime\wxocr.dll"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) {
+              throw "Missing required bundle file: $f"
+            }
+          }
+
+          $flac = Get-ChildItem -Path $distDir -Recurse -Filter "flac*.exe" -ErrorAction SilentlyContinue
+          if (-not $flac) {
+            throw "Missing SpeechRecognition flac executable in bundle!"
+          }
+          Write-Host "Bundle verified. Found flac binary: $($flac[0].FullName)"
+
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipName = "TeamsWeChatTranslator-$tag-win64-portable.zip"
+          Compress-Archive -Path "$distDir\*" -DestinationPath "dist\$zipName" -CompressionLevel Optimal -Force
+
+          $hash = (Get-FileHash "dist\$zipName" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii -NoNewline
+          Write-Host "Created dist\$zipName (SHA256: $hash)"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "Teams 实时截图与音频翻译 ${{ steps.meta.outputs.tag }}（绿色便携版）"
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## Teams 实时截图与音频翻译 ${{ steps.meta.outputs.tag }}（Windows 64位绿色便携版）
+
+            ### 使用方法
+            1. 下载下方 `TeamsWeChatTranslator-${{ steps.meta.outputs.tag }}-win64-portable.zip` 并解压到任意英文/中文目录；
+            2. 直接双击 `TeamsWeChatTranslator.exe` 运行（无需安装 Python，无需安装或登录微信）。
+
+            ### 核心特性
+            - **微信 4.x 本地离线 OCR DLL 绿色便携版**：内置 `ocr_runtime/`，零配置离线提取文字与精准像素坐标；
+            - **跨多显示器 & 异构 DPI 窗口截获**：支持主屏/4K 副屏/负坐标/横跨双屏截获 Microsoft Teams，支持后台抓图与局部区域框选（ROI）；
+            - **原位译文图 & 双语列表双视图**：原位背景自适应采样覆盖渲染，点击任意译文块即时复制；
+            - **Bing 免费翻译 + OpenAI 兼容 API**：默认开箱即用，支持一键切换 DeepSeek / OpenAI / 本地 Ollama；
+            - **实时音频输出双语字幕**：原生 Windows WASAPI Loopback 捕获扬声器/耳机声音，底部实时滚动显示双语字幕对照。
+          files: |
+            dist/TeamsWeChatTranslator-${{ steps.meta.outputs.tag }}-win64-portable.zip
+            dist/SHA256SUMS.txt
