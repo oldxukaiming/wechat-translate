@@ -1,0 +1,7 @@
+Pillow>=10.0.0
+numpy>=1.24.0
+pywin32>=306
+requests>=2.31.0
+SpeechRecognition>=3.10.0
+# 如需使用纯本地离线语音识别（可选），请额外安装：
+# faster-whisper>=1.0.0

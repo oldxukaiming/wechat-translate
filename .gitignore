@@ -1,0 +1,15 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 本地运行配置（可能包含个人 API Key，避免误上传）
+config.json
+
+# 运行日志与临时文件
+*.log
+ocr_runtime/debug.log
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
