@@ -45,7 +45,7 @@ class TranslatorConfig:
     merge_paragraphs: bool = True
     skip_same_lang: bool = True
     overlay_opacity: float = 0.95
-    refresh_interval: float = 1.5
+    refresh_interval: float = 0.2
     capture_mode: str = "auto"  # "auto" / "screen" / "printwindow"
     hotkey: str = "Ctrl+Alt+T"
     # OpenAI 兼容 API 配置
@@ -62,7 +62,7 @@ class TranslatorConfig:
     asr_api_base_url: str = ""
     asr_api_key: str = ""
     asr_api_model: str = "whisper-1"
-    asr_vad_threshold: float = 0.010
+    asr_vad_threshold: float = 0.008
     audio_panel_visible: bool = True
 
     def save(self, path: Path = CONFIG_PATH) -> None:

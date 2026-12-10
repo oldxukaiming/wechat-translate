@@ -23,12 +23,15 @@ from PIL import Image, ImageTk
 
 from audio_subtitle import (
     ASR_SOURCE_LANGUAGES,
+    AUTO_ALL_OUTPUTS_ID,
     AudioOutputDevice,
     LiveAudioTranslator,
     SubtitleItem,
+    diagnose_citrix_audio,
     list_audio_output_devices,
 )
 from overlay_renderer import RenderedRegion, render_translated_overlay
+from screen_snipper import ScreenRegionSnipper
 from translator import (
     SUPPORTED_LANGUAGES,
     TextBlock,
@@ -40,6 +43,7 @@ from wechat_ocr_engine import WeChatOCREngine
 from window_capture import (
     FrameChangeDetector,
     WindowInfo,
+    capture_screen_rect,
     capture_window,
     enable_dpi_awareness,
     list_windows,
@@ -60,16 +64,13 @@ WM_QUIT = 0x0012
 
 
 class GlobalHotkeyListener:
-    """基于 Win32 RegisterHotKey 的轻量全局热键线程，不注入键盘钩子。"""
+    """基于 Win32 RegisterHotKey 的轻量全局热键线程，支持同时监听多个热键。"""
 
-    def __init__(self, modifiers: int, vk: int, on_trigger: Callable[[], None]) -> None:
-        self.modifiers = modifiers
-        self.vk = vk
-        self.on_trigger = on_trigger
+    def __init__(self, bindings: List[Tuple[int, int, Callable[[], None]]]) -> None:
+        self.bindings = bindings
         self._thread: Optional[threading.Thread] = None
         self._thread_id: int = 0
-        self._hotkey_id = 1
-        self.registered = False
+        self.registered_ids: List[int] = []
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -81,21 +82,26 @@ class GlobalHotkeyListener:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
         self._thread_id = kernel32.GetCurrentThreadId()
-        ok = user32.RegisterHotKey(None, self._hotkey_id, self.modifiers | MOD_NOREPEAT, self.vk)
-        self.registered = bool(ok)
-        if not ok:
+        callbacks: dict[int, Callable[[], None]] = {}
+        self.registered_ids = []
+        for idx, (mods, vk, cb) in enumerate(self.bindings, start=1):
+            if user32.RegisterHotKey(None, idx, mods | MOD_NOREPEAT, vk):
+                callbacks[idx] = cb
+                self.registered_ids.append(idx)
+        if not callbacks:
             return
         msg = wintypes.MSG()
         try:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                if msg.message == WM_HOTKEY and msg.wParam == self._hotkey_id:
+                if msg.message == WM_HOTKEY and msg.wParam in callbacks:
                     try:
-                        self.on_trigger()
+                        callbacks[msg.wParam]()
                     except Exception:
                         pass
         finally:
-            user32.UnregisterHotKey(None, self._hotkey_id)
-            self.registered = False
+            for hid in self.registered_ids:
+                user32.UnregisterHotKey(None, hid)
+            self.registered_ids = []
 
     def stop(self) -> None:
         if self._thread_id:
@@ -619,6 +625,8 @@ class TeamsWeChatTranslatorApp:
         self.windows: List[WindowInfo] = []
         self.selected_hwnd: Optional[int] = None
         self.roi_norm: Optional[Tuple[float, float, float, float]] = None
+        self.screen_region: Optional[Tuple[int, int, int, int]] = None  # 全屏画框物理坐标 (l,t,r,b)
+        self._active_snipper: Optional[ScreenRegionSnipper] = None
 
         # 实时音频输出双语字幕控制器
         self.audio_devices: List[AudioOutputDevice] = []
@@ -637,6 +645,7 @@ class TeamsWeChatTranslatorApp:
 
         # 运行状态
         self.monitoring = False
+        self._monitor_after_id: Optional[str] = None
         self.busy = False
         self.selecting_roi = False
         self._closing = False
@@ -679,9 +688,12 @@ class TeamsWeChatTranslatorApp:
         self._configure_ttk_styles()
         self._build_ui()
 
-        # 全局热键：Ctrl+Alt+T (0x54)
+        # 全局热键：Ctrl+Alt+T (0x54) 立即截图翻译，Ctrl+Alt+S (0x53) 全屏画框选区
         self.hotkey_listener = GlobalHotkeyListener(
-            MOD_CONTROL | MOD_ALT, 0x54, lambda: self._post_ui(self.trigger_manual_capture)
+            [
+                (MOD_CONTROL | MOD_ALT, 0x54, lambda: self._post_ui(self.trigger_manual_capture)),
+                (MOD_CONTROL | MOD_ALT, 0x53, lambda: self._post_ui(self.start_screen_snip)),
+            ]
         )
         self.hotkey_listener.start()
 
@@ -754,16 +766,21 @@ class TeamsWeChatTranslatorApp:
         self.cmb_interval = ttk.Combobox(
             bar1,
             textvariable=self.var_interval,
-            values=["1.0s", "1.5s", "2.0s", "3.0s", "5.0s"],
+            values=["0.2s", "0.5s", "1.0s", "1.5s", "2.0s", "3.0s"],
             state="readonly",
             width=5,
             style="Dark.TCombobox",
             font=("Microsoft YaHei UI", 9),
         )
-        self.cmb_interval.pack(side="left", padx=(0, 10))
+        self.cmb_interval.pack(side="left", padx=(0, 8))
         self.cmb_interval.bind("<<ComboboxSelected>>", self._on_interval_changed)
 
-        self.btn_roi = self._make_btn(bar1, "框选区域", self.start_roi_selection, bg=COLORS["panel_alt"])
+        self.btn_snip = self._make_btn(
+            bar1, "屏幕画框 (Ctrl+Alt+S)", self.start_screen_snip, bg="#2B5B84", fg="#FFFFFF", bold=True
+        )
+        self.btn_snip.pack(side="left", padx=(0, 4))
+
+        self.btn_roi = self._make_btn(bar1, "图内框选", self.start_roi_selection, bg=COLORS["panel_alt"])
         self.btn_roi.pack(side="left", padx=(0, 4))
 
         self.btn_clear_roi = self._make_btn(
@@ -1043,6 +1060,9 @@ class TeamsWeChatTranslatorApp:
         self._make_btn(audio_bar, "复制双语字幕", self.copy_all_subtitles, bg=COLORS["panel_alt"]).pack(
             side="right", padx=(0, 6)
         )
+        self._make_btn(audio_bar, "音频诊断", self.run_audio_diagnostics, bg="#3B4252").pack(
+            side="right", padx=(0, 6)
+        )
 
         self.lbl_audio_tip = tk.Label(
             audio_bar, text="待机", bg=COLORS["panel"], fg=COLORS["muted"], font=("Microsoft YaHei UI", 8)
@@ -1233,6 +1253,7 @@ class TeamsWeChatTranslatorApp:
         if 0 <= idx < len(self.windows):
             self.selected_hwnd = self.windows[idx].hwnd
             self.roi_norm = None
+            self.screen_region = None
             self.change_detector.reset()
             self._update_roi_button_text()
             self.lbl_status.configure(text=f"已切换目标窗口：{self.windows[idx].title}")
@@ -1263,8 +1284,11 @@ class TeamsWeChatTranslatorApp:
     def _on_interval_changed(self, _event: object = None) -> None:
         try:
             val = float(self.var_interval.get().rstrip("s"))
-            self.config.refresh_interval = max(0.5, val)
+            self.config.refresh_interval = max(0.2, val)
             self.config.save()
+            if self.monitoring:
+                self._cancel_monitor_timer()
+                self._schedule_next_monitor_tick()
         except ValueError:
             pass
 
@@ -1355,7 +1379,13 @@ class TeamsWeChatTranslatorApp:
         if not self.audio_devices:
             self.refresh_audio_devices()
         idx = self.cmb_audio_device.current()
-        dev_id = self.audio_devices[idx].device_id if 0 <= idx < len(self.audio_devices) else ""
+        if 0 <= idx < len(self.audio_devices):
+            dev = self.audio_devices[idx]
+            dev_id = dev.device_id
+            is_loopback = dev.is_loopback
+        else:
+            dev_id = AUTO_ALL_OUTPUTS_ID
+            is_loopback = True
 
         if not self.subtitle_items:
             self.txt_subtitle.configure(state="normal")
@@ -1363,7 +1393,7 @@ class TeamsWeChatTranslatorApp:
             self.txt_subtitle.configure(state="disabled")
 
         self.audio_translator.update_config(self.config)
-        self.audio_translator.start(device_id=dev_id)
+        self.audio_translator.start(device_id=dev_id, is_loopback=is_loopback)
         self.btn_audio_toggle.configure(text="停止音频输出字幕", bg=COLORS["danger"])
         self.lbl_audio_tip.configure(text="正在启动音频监听...", fg=COLORS["warning"])
 
@@ -1427,24 +1457,99 @@ class TeamsWeChatTranslatorApp:
                 lines.append(f"[{it.timestamp}] {it.source_text}")
         self._set_clipboard("\n\n".join(lines), f"已复制全部 {len(self.subtitle_items)} 条音频双语字幕。")
 
-    # ==================== 区域框选（ROI） ====================
+    def run_audio_diagnostics(self) -> None:
+        """在后台采样 1 秒并弹出 Citrix/远端音频诊断报告，帮助定位音频重定向模式。"""
+        self.lbl_audio_tip.configure(text="正在采样 1 秒执行音频诊断...", fg=COLORS["warning"])
+
+        def worker() -> None:
+            try:
+                report = diagnose_citrix_audio(sample_sec=1.0)
+            except Exception as exc:
+                report = f"诊断执行出错：{exc}"
+            self._post_ui(lambda: self._show_diagnostics_report(report))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_diagnostics_report(self, report: str) -> None:
+        self.lbl_audio_tip.configure(text="诊断完成", fg=COLORS["muted"])
+        messagebox.showinfo("音频与 Citrix 重定向诊断报告", report, parent=self)
+
+    # ==================== 区域框选（屏幕直接画框 + 图内框选） ====================
 
     def _update_roi_button_text(self) -> None:
-        if self.roi_norm is None:
-            self.btn_roi.configure(text="框选区域", bg=COLORS["panel_alt"], fg=COLORS["fg"])
-            self.btn_clear_roi.configure(fg=COLORS["muted"])
-        else:
-            self.btn_roi.configure(text="重新框选区域", bg="#2B5B84", fg="#FFFFFF")
+        if self.screen_region is not None:
+            l, t, r, b = self.screen_region
+            self.btn_snip.configure(text=f"重画屏幕框 ({r-l}x{b-t})", bg="#0E7490", fg="#FFFFFF")
+            self.btn_roi.configure(text="图内框选", bg=COLORS["panel_alt"], fg=COLORS["fg"])
             self.btn_clear_roi.configure(fg=COLORS["fg"])
+        elif self.roi_norm is not None:
+            self.btn_snip.configure(text="屏幕画框 (Ctrl+Alt+S)", bg="#2B5B84", fg="#FFFFFF")
+            self.btn_roi.configure(text="重选图内框", bg="#2B5B84", fg="#FFFFFF")
+            self.btn_clear_roi.configure(fg=COLORS["fg"])
+        else:
+            self.btn_snip.configure(text="屏幕画框 (Ctrl+Alt+S)", bg="#2B5B84", fg="#FFFFFF")
+            self.btn_roi.configure(text="图内框选", bg=COLORS["panel_alt"], fg=COLORS["fg"])
+            self.btn_clear_roi.configure(fg=COLORS["muted"])
+
+    def start_screen_snip(self) -> None:
+        """全屏跨多显示器直接画框（类微信截图，完美适配 Citrix 远程桌面内部窗口）。"""
+        if self._active_snipper is not None:
+            return
+        self._cancel_monitor_timer()
+        was_monitoring = self.monitoring
+        self.selecting_roi = True
+
+        # 先暂时隐藏本译文窗口，避免遮挡屏幕上的 Citrix / Teams 画面
+        self.root.withdraw()
+        self.root.update_idletasks()
+
+        def _launch() -> None:
+            def _on_selected(rect: Tuple[int, int, int, int]) -> None:
+                self._active_snipper = None
+                self.selecting_roi = False
+                self.root.deiconify()
+                self.root.lift()
+                self.screen_region = rect
+                self.roi_norm = None
+                self.change_detector.reset()
+                self._update_roi_button_text()
+                self.switch_view("overlay")
+                self.trigger_manual_capture()
+                if was_monitoring and self.monitoring:
+                    self._schedule_next_monitor_tick()
+
+            def _on_cancel() -> None:
+                self._active_snipper = None
+                self.selecting_roi = False
+                self.root.deiconify()
+                self.lbl_status.configure(text="已取消屏幕画框。")
+                if was_monitoring and self.monitoring:
+                    self._schedule_next_monitor_tick()
+
+            try:
+                self._active_snipper = ScreenRegionSnipper(
+                    self.root, on_selected=_on_selected, on_cancel=_on_cancel
+                )
+            except Exception as exc:
+                self._active_snipper = None
+                self.selecting_roi = False
+                self.root.deiconify()
+                messagebox.showerror("屏幕画框失败", str(exc), parent=self)
+                if was_monitoring and self.monitoring:
+                    self._schedule_next_monitor_tick()
+
+        # 等待窗口退场后再冻结桌面画面
+        self.root.after(140, _launch)
 
     def start_roi_selection(self) -> None:
         if self.selected_hwnd is None:
             self.refresh_windows()
         if self.selected_hwnd is None:
-            messagebox.showwarning("提示", "请先打开 Microsoft Teams 窗口并点击“刷新”。", parent=self)
+            messagebox.showwarning("提示", "请先打开 Microsoft Teams 窗口并点击“刷新”，或直接使用“屏幕画框”。", parent=self)
             return
 
-        # 框选需要在完整窗口画布上进行：先临时清除旧选区并抓取整窗原图
+        # 框选需要在完整窗口画布上进行：先暂停后台监控避免重绘冲掉画框
+        self._cancel_monitor_timer()
         try:
             full_img = capture_window(
                 self.selected_hwnd, roi_norm=None, capture_mode=self.config.capture_mode
@@ -1453,6 +1558,7 @@ class TeamsWeChatTranslatorApp:
             messagebox.showerror("无法截获窗口", str(exc), parent=self)
             return
 
+        self.screen_region = None
         self.roi_norm = None
         self.last_raw_image = full_img
         self.last_overlay_image = full_img
@@ -1462,13 +1568,14 @@ class TeamsWeChatTranslatorApp:
         self.switch_view("original")
         self.canvas.configure(cursor="crosshair")
         self.lbl_inspector.configure(
-            text="【区域框选模式】请在上方 Teams 窗口画面中按住鼠标左键拖拽框选要监控翻译的区域（例如聊天区或字幕区）...",
+            text="【图内框选模式】请在上方预览画面中按住鼠标左键拖拽画框（也可直接用顶部“屏幕画框”在桌面上画）...",
             fg=COLORS["warning"],
         )
         self._redraw_canvas()
 
     def clear_roi_selection(self) -> None:
         self.roi_norm = None
+        self.screen_region = None
         self.selecting_roi = False
         self.canvas.configure(cursor="arrow")
         self.change_detector.reset()
@@ -1476,60 +1583,89 @@ class TeamsWeChatTranslatorApp:
         self.lbl_status.configure(text="已恢复为全窗口截获。")
         if self.selected_hwnd is not None:
             self.trigger_manual_capture()
+        if self.monitoring:
+            self._schedule_next_monitor_tick()
 
     # ==================== 核心截获 -> 微信 OCR -> 翻译流水线 ====================
 
     def trigger_manual_capture(self) -> None:
         self._run_capture_pipeline(force=True)
 
+    def _cancel_monitor_timer(self) -> None:
+        if self._monitor_after_id is not None:
+            try:
+                self.root.after_cancel(self._monitor_after_id)
+            except Exception:
+                pass
+            self._monitor_after_id = None
+
+    def _schedule_next_monitor_tick(self) -> None:
+        self._cancel_monitor_timer()
+        if not self.monitoring or self._closing or self.selecting_roi:
+            return
+        delay_ms = max(200, int(round(self.config.refresh_interval * 1000)))
+        self._monitor_after_id = self.root.after(delay_ms, self._on_monitor_tick)
+
+    def _on_monitor_tick(self) -> None:
+        self._monitor_after_id = None
+        if not self.monitoring or self._closing or self.selecting_roi:
+            return
+        if self.busy:
+            self._schedule_next_monitor_tick()
+            return
+        self._run_capture_pipeline(force=False)
+
     def toggle_monitoring(self) -> None:
         if self.monitoring:
             self.monitoring = False
+            self._cancel_monitor_timer()
             self.btn_monitor.configure(text="开启自动监控", bg="#256D4A")
             self.lbl_status.configure(text="自动监控已暂停。")
         else:
-            if self.selected_hwnd is None:
+            if self.screen_region is None and self.selected_hwnd is None:
                 self.refresh_windows()
-            if self.selected_hwnd is None:
-                messagebox.showwarning("提示", "未找到可监控的窗口，请先打开 Teams 后点刷新。", parent=self)
+            if self.screen_region is None and self.selected_hwnd is None:
+                messagebox.showwarning("提示", "请先选择目标窗口或点击“屏幕画框”框选要监控的区域。", parent=self)
                 return
             self.monitoring = True
             self.change_detector.reset()
             self.btn_monitor.configure(text="停止自动监控", bg=COLORS["danger"])
-            self.lbl_status.configure(text="已开启自动实时监控（画面有变化时自动识别翻译）...")
-            self._schedule_monitor_tick()
-
-    def _schedule_monitor_tick(self) -> None:
-        if not self.monitoring or self._closing:
-            return
-        self._run_capture_pipeline(force=False)
-        delay_ms = max(500, int(self.config.refresh_interval * 1000))
-        self.root.after(delay_ms, self._schedule_monitor_tick)
+            self.lbl_status.configure(
+                text=f"已开启自动实时监控（每 {self.config.refresh_interval:.1f}s 检测画面变化）..."
+            )
+            self._on_monitor_tick()
 
     def _run_capture_pipeline(self, force: bool = True) -> None:
         if self.busy or self.selecting_roi:
             return
-        if self.selected_hwnd is None:
+        if self.screen_region is None and self.selected_hwnd is None:
             if force:
                 self.refresh_windows()
             if self.selected_hwnd is None:
-                self.lbl_status.configure(text="未选中目标窗口，请先打开 Teams 并刷新窗口列表。")
+                self.lbl_status.configure(text="未选中目标窗口，请先打开 Teams 刷新或点击“屏幕画框”。")
                 return
         if self.ocr_engine is None:
             if force:
                 self.lbl_status.configure(text="微信 OCR DLL 尚未就绪，请稍候...")
+            if self.monitoring:
+                self._schedule_next_monitor_tick()
             return
 
         hwnd = self.selected_hwnd
         roi = self.roi_norm
+        screen_rect = self.screen_region
         cap_mode = self.config.capture_mode
         self.busy = True
         if force:
-            self.lbl_status.configure(text="正在截获窗口画面并调用微信本地 OCR DLL...")
+            self.lbl_status.configure(text="正在截获画面并调用微信本地 OCR DLL...")
 
         def worker() -> None:
             try:
-                img = capture_window(hwnd, roi_norm=roi, capture_mode=cap_mode)
+                if screen_rect is not None:
+                    img = capture_screen_rect(*screen_rect)
+                else:
+                    img = capture_window(hwnd, roi_norm=roi, capture_mode=cap_mode)  # type: ignore[arg-type]
+
                 if not force and not self.change_detector.has_changed(img):
                     self._post_ui(lambda: self._finish_busy_nochange())
                     return
@@ -1567,12 +1703,16 @@ class TeamsWeChatTranslatorApp:
 
     def _finish_busy_nochange(self) -> None:
         self.busy = False
+        if self.monitoring:
+            self._schedule_next_monitor_tick()
 
     def _handle_pipeline_error(self, err_msg: str, force: bool) -> None:
         self.busy = False
         self.lbl_status.configure(text=f"出错：{err_msg[:90]}")
         if force and ("不存在" in err_msg or "已关闭" in err_msg):
             self.refresh_windows()
+        if self.monitoring:
+            self._schedule_next_monitor_tick()
 
     def _apply_pipeline_result(
         self,
@@ -1586,12 +1726,20 @@ class TeamsWeChatTranslatorApp:
         provider: str,
     ) -> None:
         self.busy = False
+        if self.selecting_roi:
+            # 正在画框选区时丢弃过期的后台识别帧，避免把选框冲掉
+            return
         self.last_raw_image = raw_img
         self.last_overlay_image = overlay_img
         self.last_blocks = blocks
         self.last_regions = regions
 
-        roi_tag = "局部选区" if self.roi_norm else "全窗口"
+        if self.screen_region is not None:
+            roi_tag = "屏幕画框"
+        elif self.roi_norm is not None:
+            roi_tag = "图内选区"
+        else:
+            roi_tag = "全窗口"
         translated_cnt = sum(1 for b in blocks if not b.skipped)
         self.lbl_status.configure(
             text=(
@@ -1604,6 +1752,8 @@ class TeamsWeChatTranslatorApp:
             self._redraw_canvas()
         else:
             self._refresh_bilingual_text()
+        if self.monitoring:
+            self._schedule_next_monitor_tick()
 
     # ==================== 画布渲染与交互 ====================
 
@@ -1617,6 +1767,8 @@ class TeamsWeChatTranslatorApp:
         self._redraw_canvas()
 
     def _redraw_canvas(self) -> None:
+        if self.selecting_roi and self._drag_start is not None:
+            return
         self.canvas.delete("all")
         img = self._active_canvas_image()
         cw = max(1, self.canvas.winfo_width())
@@ -1760,6 +1912,8 @@ class TeamsWeChatTranslatorApp:
         self._update_roi_button_text()
         self.switch_view("overlay")
         self.trigger_manual_capture()
+        if self.monitoring:
+            self._schedule_next_monitor_tick()
 
     # ==================== 双语列表与剪贴板 ====================
 
@@ -1831,6 +1985,13 @@ class TeamsWeChatTranslatorApp:
     def _on_close(self) -> None:
         self._closing = True
         self.monitoring = False
+        self._cancel_monitor_timer()
+        if self._active_snipper is not None:
+            try:
+                self._active_snipper._close_all()
+            except Exception:
+                pass
+            self._active_snipper = None
         try:
             self.audio_translator.stop()
         except Exception:
